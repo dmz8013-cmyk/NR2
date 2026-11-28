@@ -7,9 +7,11 @@
 - 폴백 규칙: 어떤 매체든 1차 수집 0건이면 네이버 보완으로 자동 전환,
   RSS/HTML 매체의 0건 폴백은 관리자 DM 한 줄 로그
 - 발행은 잡별 화이트리스트에 있는 매체만 (목록 밖 매체는 수집돼도 미발행)
-- 2026-09-04: 아침(PAPERS 16개, 06:00/07:00)과 석간(EVENING_PAPERS 3개,
-  13:30/13:31)을 완전 분리 — 문화일보·내일신문·헤럴드경제는 석간 전용,
-  아시아경제는 제외 유지. 두 목록은 교차 발행 금지(화이트리스트 게이트가 차단).
+- 2026-09-04: 아침(PAPERS 16개, 06:00/07:00)과 석간(EVENING_PAPERS, 13:30/13:31)을
+  완전 분리. 두 목록은 교차 발행 금지(화이트리스트 게이트가 차단).
+- 2026-11-28: 석간에 아시아경제(네이버 oid 277) 추가 → 문화일보·내일신문·헤럴드경제·아시아경제
+  4사 석간 전용. 아시아경제 사설은 평일 11:00 네이버 게시(11/20~27 5영업일 확인).
+  석간 매체가 네이버 보완 후에도 0건이면 그 매체만 빼고 발송 + 관리자 DM.
 """
 import os
 import re
@@ -81,18 +83,19 @@ PAPERS = {
 }
 
 # 석간 전용 목록 (13:30/13:31 잡) — 아침 PAPERS와 완전 분리, 교차 발행 금지.
-# 문화일보·헤럴드경제는 자체 수집 경로가 없어 네이버 보완, 내일신문은 전용 파서.
-# 아시아경제는 제외 유지 (2026-09-04 결정).
+# 문화일보·헤럴드경제·아시아경제는 자체 수집 경로가 없어 네이버 보완, 내일신문은 전용 파서.
+# 목록 순서 = 출력 순서. 아시아경제는 2026-11-28 추가(네이버 언론사 코드 277).
 EVENING_PAPERS = {
     '석간지': [
         {'name': '문화일보', 'kind': 'none'},
         {'name': '내일신문', 'kind': 'direct'},
         {'name': '헤럴드경제', 'kind': 'none'},
+        {'name': '아시아경제', 'kind': 'none', 'naver_oid': '277'},
     ],
 }
 
 # 잡별 발행 화이트리스트 — 목록 밖 매체는 수집돼도 발행하지 않음 (format_message 최종 게이트).
-# 아침 16개 / 석간 3개, 서로 교차 발행 금지.
+# 아침 16개 / 석간 4개, 서로 교차 발행 금지.
 ALLOWED_PAPERS = {p['name'] for _cat in PAPERS.values() for p in _cat}
 EVENING_ALLOWED = {p['name'] for _cat in EVENING_PAPERS.values() for p in _cat}
 
@@ -497,8 +500,26 @@ def _mark_evening_sent(key):
         logger.warning(f'[석간] 발송 기록 실패(무시): {e}')
 
 
+def _evening_missing(editorials):
+    """석간 매체 중 네이버 보완 후에도 0건인 매체명 목록 (출력 순서 유지)."""
+    return [name for rows in editorials.values() for name, titles, _ in rows
+            if name in EVENING_ALLOWED and not titles]
+
+
+def _notify_evening_missing(editorials):
+    """0건 매체는 format_message 가 자동으로 빼고 발송한다 — 관리자에게만 알린다.
+    13:30 SOB 잡에서만 호출(13:31 누렁이 잡은 같은 결과라 중복 DM 방지)."""
+    missing = _evening_missing(editorials)
+    if missing:
+        msg = (f'⚠️ 석간 사설: {" · ".join(missing)} 0건(네이버 보완 후) '
+               f'— 해당 매체 제외하고 발송')
+        logger.warning(f'[석간] {msg}')
+        _notify_admin(msg)
+    return missing
+
+
 def send_editorial_afternoon():
-    """석간 사설 — SOB Scrap 채널 (13:30). 문화일보·내일신문·헤럴드경제만."""
+    """석간 사설 — SOB Scrap 채널 (13:30). 문화일보·내일신문·헤럴드경제·아시아경제만."""
     logger.info('=== 석간 사설봇 시작 (SOB Scrap) ===')
     print('석간 사설봇 시작 (SOB Scrap)...')
     reason = _evening_skip_reason()
@@ -516,6 +537,7 @@ def send_editorial_afternoon():
         logger.warning('[석간] 수집 0건 — 발송 생략')
         _notify_admin('⚠️ 석간 사설 수집 0건 — 발송 생략')
         return
+    _notify_evening_missing(editorials)
     _send_split(format_message(editorials, header=_evening_header(), allowed=EVENING_ALLOWED),
                 BOT_TOKEN, CHAT_ID, 'SOB Scrap 석간')
     _mark_evening_sent('evening_editorial_sent_sob')
@@ -523,7 +545,7 @@ def send_editorial_afternoon():
 
 
 def send_editorial_afternoon_nureongi():
-    """석간 사설 — 누렁이 정보방 (13:31). 문화일보·내일신문·헤럴드경제만."""
+    """석간 사설 — 누렁이 정보방 (13:31). 문화일보·내일신문·헤럴드경제·아시아경제만."""
     logger.info('=== 석간 사설봇 시작 (누렁이) ===')
     NUREONGI_TOKEN = os.environ.get('NUREONGI_NEWS_BOT_TOKEN')
     NUREONGI_CHAT = '@gazzzza2025'
