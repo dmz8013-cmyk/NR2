@@ -62,6 +62,101 @@ LAST_ARTICLES: list = []          # 직전 수집 기사 풀 (섹션 채움·출
 LAST_TIMELINESS_EXCLUDED: list = []
 LAST_TIMELINESS_LENIENT: list = []
 LAST_AGE_DROPPED: list = []       # 24h 하드 필터로 제거된 기사 (회차 DM 표기용)
+LAST_WINDOW: tuple = ()           # (start, end) — 섹션 재검색이 같은 수집 창을 쓴다
+
+# 섹션 예약 슬롯 (2026-11-30): 상위 60건을 속보 우선으로 자르면 '탄핵' 보도가 몰린 날
+# 다른 섹션 기사가 통째로 잘린다(11/30 13:00: 창 내 281건 중 속보 43건이 60칸 대부분 차지,
+# 국민의힘 10~12시 기사 대부분 탈락). 섹션 키워드 기사를 먼저 최대 N건 확보한다.
+SECTION_RESERVE = {"국민의힘": 8, "비교섭단체": 6}
+# 0건 섹션 재검색어 — section_fill 이 '보도 없음'을 쓰기 전에 그 섹션만 한 번 더 검색한다.
+SECTION_RESEARCH_QUERIES = {
+    "이재명 정부": ["대통령실", "국무회의"],
+    "더불어민주당": ["민주당 최고위", "민주당 원내대표"],
+    "국민의힘": ["국민의힘", "장동혁", "국민의힘 최고위"],
+    "비교섭단체": ["조국혁신당", "개혁신당", "진보당", "한동훈"],
+    "법조": ["검찰", "법원 판결", "외교부"],
+}
+
+
+def _clean(t):
+    return (t or '').replace('<b>', '').replace('</b>', '').replace('&quot;', '"').replace('&amp;', '&').replace('&lt;', '<').replace('&gt;', '>')
+
+
+def _reserve_sections(sorted_articles, cap=60):
+    """속보 우선·최신순으로 정렬된 목록에서 cap 건 선택. SECTION_RESERVE 섹션 기사를 먼저 확보.
+
+    결과 순서는 원래 정렬 순서를 유지한다(프롬프트의 [#번호] 체계 불변).
+    """
+    try:
+        from section_fill import SECTION_KEYWORDS
+    except Exception:
+        return sorted_articles[:cap]
+    chosen = set()
+    for sec, n in SECTION_RESERVE.items():
+        kws = SECTION_KEYWORDS.get(sec, [])
+        picked = 0
+        # 예약분은 최신순으로 뽑는다(속보 여부 무관)
+        for i, a in sorted(enumerate(sorted_articles),
+                           key=lambda x: -(x[1]['pub_date'].timestamp() if x[1].get('pub_date') else 0)):
+            if picked >= n:
+                break
+            if i in chosen:
+                continue
+            if any(k in a.get('title', '') for k in kws):
+                chosen.add(i)
+                picked += 1
+    for i in range(len(sorted_articles)):
+        if len(chosen) >= cap:
+            break
+        chosen.add(i)
+    return [a for i, a in enumerate(sorted_articles) if i in chosen]
+
+
+def research_section(section, pool, window=None, per_query=30):
+    """0건 섹션 재검색 — 같은 수집 창 안에서 그 섹션 검색어만 다시 조회.
+
+    정확도순(sim)으로 받아 창 밖은 버린다 — 최신순 30건은 바쁜 날 30분치밖에 안 된다.
+    제목에 섹션 키워드가 있는 기사만(본문 언급만으로 걸린 기사 제외),
+    pool 에 이미 있는 기사(URL·제목 앞 30자)는 뺀다. → 새 기사 목록(최대 10건, 최신순).
+    """
+    try:
+        from section_fill import SECTION_KEYWORDS
+        kws = SECTION_KEYWORDS.get(section, [])
+    except Exception:
+        kws = []
+    start, end = window or LAST_WINDOW or (None, None)
+    if start is None:
+        return []
+    have_url, have_title = set(), set()
+    try:
+        import url_dedup
+        norm = url_dedup.normalize
+    except Exception:
+        norm = lambda u: u
+    for a in pool:
+        have_url.add(norm(a.get('link', '')))
+        have_title.add(a.get('title', '')[:30])
+    out = []
+    for q in SECTION_RESEARCH_QUERIES.get(section, []):
+        for item in search_naver_news(q, display=per_query, sort='sim'):
+            title, link = _clean(item.get('title', '')), item.get('originallink', '') or item.get('link', '')
+            if title[:30] in have_title or norm(link) in have_url:
+                continue
+            if kws and not any(k in title for k in kws):
+                continue
+            try:
+                pd = datetime.strptime(item.get('pubDate', ''), '%a, %d %b %Y %H:%M:%S %z').astimezone(KST)
+            except Exception:
+                continue                       # 재검색분은 발행시각 확인된 것만
+            if not (start <= pd <= end):
+                continue
+            have_title.add(title[:30]); have_url.add(norm(link))
+            out.append({'title': title, 'description': _clean(item.get('description', '')), 'link': link,
+                        'pub_date': pd, 'query': f'재검색:{q}', 'breaking': bool(BREAKING_RE.search(title))})
+    out.sort(key=lambda a: -a['pub_date'].timestamp())
+    out = out[:10]
+    logger.warning(f"[섹션재검색] {section}: 신규 {len(out)}건 ({SECTION_RESEARCH_QUERIES.get(section, [])})")
+    return out
 
 
 def collect_political_news(is_afternoon=True):
@@ -124,7 +219,9 @@ def collect_political_news(is_afternoon=True):
 
     # 속보(북한·미사일·합참·속보·단독·탄핵·계엄) 우선 → 최신순. 상위 60건
     all_articles.sort(key=lambda x: (not x.get('breaking', False), -(x['pub_date'].timestamp() if x['pub_date'] else 0)))
-    all_articles = all_articles[:60]
+    _n_window = len(all_articles)
+    all_articles = _reserve_sections(all_articles, 60)
+    logger.info(f"[정치] 창 내 {_n_window}건 → {len(all_articles)}건 (섹션 예약 {SECTION_RESERVE})")
 
     # 시의성 필터 (공통): 발행일 ∈ {오늘, 전일} 만 통과 — 네이버 pubDate 가 재색인 시각일 때
     # 옛 기사가 '오늘' 로 들어오는 경우는 기사 HTML 메타(회당 ≤30건) 로 재확인
@@ -184,8 +281,9 @@ def collect_political_news(is_afternoon=True):
     except Exception as he:
         logger.error(f"[24h 하드] 적용 실패: {he}")
 
-    global LAST_ARTICLES
+    global LAST_ARTICLES, LAST_WINDOW
     LAST_ARTICLES = list(all_articles)
+    LAST_WINDOW = (start_time, end_time)
     logger.info(f"수집된 정치 기사: {len(all_articles)}개 ({'오후' if is_afternoon else '저녁'}, "
                 f"속보 {sum(1 for a in all_articles if a.get('breaking'))}건, 창 {start_time:%m/%d %H:%M}~{end_time:%H:%M})")
     return all_articles
@@ -228,9 +326,9 @@ def generate_political_briefing(articles, is_afternoon=True):
         allowed_endings_str = '확정, 체결, 비판, 기각'
 
     try:
-        from src_bind import PROMPT_RULE as src_rule
+        from src_bind import PROMPT_RULE as src_rule, FACT_ONLY_RULE as fact_rule
     except Exception:
-        src_rule = ""
+        src_rule, fact_rule = "", ""
     from publish_guard import prompt_rules
     pg_rules = prompt_rules(now.strftime('%m/%d'))
     prompt = f"""{fact_context}당신은 한국 정치 전문 뉴스 브리핑 AI입니다.
@@ -268,13 +366,13 @@ def generate_political_briefing(articles, is_afternoon=True):
 
 [작성 규칙]
 1. 각 항목은 '▪'로 시작하는 1줄 요약 (핵심만). 섹션 헤더 아래 구분선(─────) 금지
-2. 말투는 단정하고 날카롭게 (예: "~로 파장", "~논란 점화", "~세 과시").
+2. 말투는 단정하게. 기사에 있는 사실만 쓰고 전망·해석·평가를 덧붙이지 마세요(아래 [사실만 쓰기] 참조).
    전언·풍문 술어 절대 금지: '전해졌다/전해짐/전해진다', '알려졌다/알려짐',
    '~로 보인다', '~는 관측' — 확인된 사실만. 항목 종결은 명사형(…음/됨/임)
    또는 사실 서술 술어로 통일 (허용 예: {allowed_endings_str})
 2-1. 출처·참고 링크 블록은 시스템이 발송 시 자동 삽입 — 본문에 '출처:'·URL 줄 금지
 3. 마침표 세 개(...) 대신 반드시 유니코드 말줄임표(…)를 사용
-4. 제공된 기사 제목과 요약을 최대한 활용하여 브리핑을 작성하세요. 기사에 없는 내용을 지어내지는 말되, 제목에서 충분히 유추 가능한 내용은 자연스럽게 서술하세요.
+4. 제공된 기사 제목과 요약에 적힌 내용만으로 작성하세요. 제목에서 유추한 내용·배경 설명을 덧붙이지 마세요.
 5. 각 섹션에 해당 기사가 부족하면 1개까지 줄여도 됨. 해당 섹션에 기사가 전혀 없으면 "금일 주요 보도 없음"으로 짧게 처리
 6. 총 분량: 텔레그램 한 메시지에 맞게 (3500자 이내)
 7. 제목은 반드시 자극적이고 흥미를 유발하는 문구로
@@ -311,6 +409,7 @@ def generate_political_briefing(articles, is_afternoon=True):
     '~가다/~하다' 같은 어색한 종결로 끝내지 마세요.
 
 {src_rule}
+{fact_rule}
 [오늘 {time_range} 정치 뉴스]
 {news_block}"""
 
@@ -553,7 +652,8 @@ def send_political_briefing(is_afternoon=True):
         steps = (
             ("출처매칭", lambda b: sf.source_match_guard(b, pool), "source_dropped_items"),
             ("속보",     lambda b: sf.enforce_breaking(b, pool, _gc), "breaking_notes"),
-            ("섹션채움", lambda b: sf.fill_empty_sections(b, pool, _gc, prior_titles), "fill_notes"),
+            ("섹션채움", lambda b: sf.fill_empty_sections(b, pool, _gc, prior_titles,
+                                                         research=lambda sec: research_section(sec, pool)), "fill_notes"),
             ("반박보강", lambda b: sf.enforce_rebuttal(b, pool, _gc), "rebuttal_notes"),
         )
         for label, fn, attr in steps:

@@ -228,7 +228,8 @@ def enforce(briefing: str, pool: list[dict], briefing_type: str,
         info["check_counts"].update(_ccounts)
         try:
             import briefing_dedup
-            briefing, _dn = briefing_dedup.dedup(briefing, info["bound_items"])
+            briefing, _dn = briefing_dedup.dedup(briefing, info["bound_items"],
+                                                    event=(briefing_type or "").startswith("political"))
             info["content_notes"] += [f"병합: {n}" for n in _dn]
         except Exception as de:
             logger.warning(f"[병합] 실패(계속): {de}")

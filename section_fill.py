@@ -28,15 +28,35 @@ PARTY_WORDS = {"더불어민주당": ("민주당", "더불어민주당", "與", 
 NO_NEWS = "▪ 금일 주요 보도 없음"
 MIN_ITEMS, MAX_ITEMS = 2, 5
 
+try:
+    from src_bind import FACT_ONLY_RULE, SRC_RE, ID_RE
+except Exception:                                    # pragma: no cover — src_bind 는 같은 저장소
+    FACT_ONLY_RULE = ""
+    SRC_RE = re.compile(r"\{{1,2}src:\s*((?:#\d+\s*[,·]?\s*)+)\}{1,2}")
+    ID_RE = re.compile(r"#(\d+)")
+
+# 채움·속보·반박 항목도 {src:#번호} 를 단다 (2026-11-30). 이전엔 태그가 없어 뒤의
+# src_bind.enforce 가 '무출처'로 전부 지웠다 — 11/30 13:00 국민의힘 채움 2건 삭제 → 보도없음.
 GEN_PROMPT = """당신은 한국 정치 뉴스 브리핑 AI다. 아래 기사만 근거로 '{section}' 섹션 항목을 {n}개 작성하라.
 규칙: 각 항목은 '▪'로 시작하는 1줄(60~110자), 통신사 데스크 톤, 명사형(…음/됨/임) 또는 사실 서술 술어로 종결.
 전언·풍문 술어('전해졌다/알려졌다/~로 보인다') 금지, 기사에 없는 사실·수치·감정 추측 금지, 큰따옴표 금지(필요 시 작은따옴표).
 사전에 없는 인물의 직함은 기사 표기 그대로. 기사가 섹션과 무관하면 그 기사는 쓰지 말 것. 쓸 기사가 하나도 없으면 'NONE' 만 출력.
-
+각 항목 끝에 근거 기사 번호를 {{src:#번호}} 로 붙일 것(기사 하나만). 예: ▪ 국회가 예산안을 의결했음. {{src:#12}}
+{fact_rule}
 [기사]
 {articles}
 
 항목만 출력."""
+
+
+def _pool_id(a: dict, pool: list[dict] | None) -> int | None:
+    """풀 안 기사 번호(1부터, 본 브리핑 프롬프트의 [#번호] 와 같은 체계). 동일 객체 기준."""
+    if not pool:
+        return None
+    for i, p in enumerate(pool, 1):
+        if p is a:
+            return i
+    return None
 
 
 def _header_re():
@@ -118,22 +138,61 @@ def candidates_for(section: str, articles: list[dict], used: list[str], limit: i
     return out[:limit]
 
 
-def _gen_items(section: str, cands: list[dict], n: int, client, model: str) -> list[str]:
+def _gen_items(section: str, cands: list[dict], n: int, client, model: str,
+               pool: list[dict] | None = None) -> list[str]:
+    """후보 기사로 항목 n개 생성. → ['본문 {src:#id}', …].
+
+    pool 을 주면 후보를 풀 번호로 매겨 모델이 {src:#id} 를 달게 하고, 결과를 검증한다:
+    태그가 후보 1건을 정확히 가리키면 유지, 태그가 없으면 제목 겹침으로 단일 후보를
+    찾을 때만 붙이고, 후보 밖 번호·2건 이상 혼합은 버린다.
+    """
     if not cands or client is None:
         return []
-    block = "\n".join(f"{i}. [{a.get('title', '')}] {(a.get('description') or '')[:140]}" for i, a in enumerate(cands, 1))
+    ids = [_pool_id(a, pool) for a in cands]
+    pooled = bool(pool) and all(i is not None for i in ids)
+    if not pooled:                               # 풀 밖 후보(테스트·구 호출) → 로컬 번호, 태그 검증 생략
+        ids = list(range(1, len(cands) + 1))
+    by_id = dict(zip(ids, cands))
+    block = "\n".join(f"[#{i}] {a.get('title', '')} — {(a.get('description') or '')[:140]}" for i, a in by_id.items())
     try:
         resp = client.messages.create(model=model, max_tokens=600,
-                                      messages=[{"role": "user", "content": GEN_PROMPT.format(section=section, n=n, articles=block)}])
+                                      messages=[{"role": "user", "content": GEN_PROMPT.format(
+                                          section=section, n=n, articles=block, fact_rule=FACT_ONLY_RULE)}])
         txt = (resp.content[0].text or "").strip()
     except Exception as e:
         logger.warning(f"[섹션채움] 생성 실패({section}): {e}")
         return []
     if txt.upper().startswith("NONE"):
         return []
-    items = [ln.strip().lstrip("▪").strip() for ln in txt.split("\n") if ln.strip().startswith("▪")]
-    items = [x for x in items if 20 <= len(x) <= 160 and not re.search(r"(전해졌|알려졌|로 보인다|는 관측)", x)]
-    return items[:n]
+    out = []
+    for ln in txt.split("\n"):
+        s = ln.strip()
+        if not s.startswith("▪"):
+            continue
+        m = SRC_RE.search(s)
+        tag_ids = [int(x) for x in ID_RE.findall(m.group(1))] if m else []
+        body = SRC_RE.sub("", s).lstrip("▪").strip()
+        if not (20 <= len(body) <= 160) or re.search(r"(전해졌|알려졌|로 보인다|는 관측)", body):
+            continue
+        if not pooled:
+            out.append(body)
+            continue
+        if tag_ids:
+            if len(tag_ids) != 1 or tag_ids[0] not in by_id:
+                logger.warning(f"[섹션채움] 출처 번호 부적합 {tag_ids} — 제외: {body[:40]}")
+                continue
+            sid = tag_ids[0]
+        else:
+            # 태그 누락 → 제목 겹침 최고 후보가 단독 1위(겹침 3 이상)일 때만 그 번호를 붙인다
+            scored = sorted(((_overlap(body, a.get("title", "")), i) for i, a in by_id.items()), reverse=True)
+            top = scored[0] if scored else (0, None)
+            runner = scored[1][0] if len(scored) > 1 else -1
+            if top[0] < 3 or top[0] == runner:
+                logger.warning(f"[섹션채움] 출처 태그 없음·단일 매칭 실패(겹침 {top[0]}/{runner}) — 제외: {body[:40]}")
+                continue
+            sid = top[1]
+        out.append(f"{body} {{src:#{sid}}}")
+    return out[:n]
 
 
 def _insert(lines: list, sec: dict, bodies: list[str], top: bool = False) -> None:
@@ -147,8 +206,12 @@ def _insert(lines: list, sec: dict, bodies: list[str], top: bool = False) -> Non
 
 
 def fill_empty_sections(briefing: str, articles: list[dict], client=None, prior_items: list[str] | None = None,
-                        model: str = "claude-haiku-4-5-20251001") -> tuple[str, list[str]]:
-    """빈 섹션 → 재탐색·재생성(최대 MAX_ITEMS), 후보 없으면 NO_NEWS. 1개뿐인 섹션은 MIN_ITEMS 까지 보충. → (텍스트, 보고)."""
+                        model: str = "claude-haiku-4-5-20251001", research=None) -> tuple[str, list[str]]:
+    """빈 섹션 → 재탐색·재생성(최대 MAX_ITEMS), 후보 없으면 NO_NEWS. 1개뿐인 섹션은 MIN_ITEMS 까지 보충. → (텍스트, 보고).
+
+    research(section) → [기사…]: 0건 섹션이 풀에서 못 채워지면 그 섹션만 한 번 더 검색한다(2026-11-30).
+    새 기사는 articles 끝에 붙인다 — 호출부의 풀과 같은 리스트라 뒤의 src_bind·게이트도 번호로 찾는다.
+    """
     notes = []
     for _ in range(len(SECTIONS) + 1):                   # 삽입으로 인덱스가 변하므로 섹션별로 재파싱
         secs = parse_sections(briefing)
@@ -163,7 +226,18 @@ def fill_empty_sections(briefing: str, articles: list[dict], client=None, prior_
         have = [b for _, b in sec["items"]]
         need = MIN_ITEMS - len(have)
         cands = candidates_for(target, articles, _used_titles(briefing, prior_items))
-        gen = _gen_items(target, cands, need, client, model) if cands else []
+        gen = _gen_items(target, cands, need, client, model, pool=articles) if cands else []
+        if not gen and not have and research is not None:
+            try:
+                fresh = research(target) or []
+            except Exception as re_err:
+                logger.warning(f"[섹션채움] 재검색 실패({target}): {re_err}")
+                fresh = []
+            notes.append(f"재검색:{target} +{len(fresh)}건")
+            if fresh:
+                articles.extend(fresh)
+                cands = candidates_for(target, articles, _used_titles(briefing, prior_items))
+                gen = _gen_items(target, cands, need, client, model, pool=articles) if cands else []
         if gen:
             _insert(lines, sec, gen)
             notes.append(f"채움:{target} {len(gen)}건(후보 {len(cands)})")
@@ -225,7 +299,7 @@ def enforce_breaking(briefing: str, articles: list[dict], client=None, model: st
             continue
         if not section or section not in secs:
             continue
-        gen = _gen_items(section, [a], 1, client, model)
+        gen = _gen_items(section, [a], 1, client, model, pool=articles)
         if gen:
             _insert(lines, secs[section], gen, top=True)
             notes.append(f"속보 생성·상단 배치({section}): {gen[0][:40]}")
@@ -260,7 +334,7 @@ def enforce_rebuttal(briefing: str, articles: list[dict], client=None, model: st
                      and re.search(r"(반박|반발|맞서|역공|비판|공세|규탄|해명|입장)", f"{a.get('title', '')} {a.get('description', '')}")]
             if not cands:
                 continue
-            gen = _gen_items(other, cands[:3], 1, client, model)
+            gen = _gen_items(other, cands[:3], 1, client, model, pool=articles)
             if gen:
                 lines = briefing.split("\n")
                 _insert(lines, parse_sections(briefing)[other], gen)

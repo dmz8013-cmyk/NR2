@@ -38,6 +38,20 @@ PROMPT_RULE = (
 )
 
 
+# 사실만 쓰기 (2026-11-30): 11/30 13:00 '노사 모두 반발 속 추진 강행 움직임' — 원문 제목의
+# 주어(與)를 대통령으로 바꾸고 '반발·움직임'을 덧붙였다. 생성·채움·분리 프롬프트 공통.
+INTERPRETIVE_WORDS = ("움직임", "전망", "관측", "주목", "파장", "기류", "수순", "가능성", "신호탄",
+                      "행보", "분위기", "후폭풍", "노림수", "포석", "승부수", "급물살", "제동")
+FACT_ONLY_RULE = (
+    "[사실만 쓰기 — 반드시 지킬 것]\n"
+    "· 항목 문장은 근거 기사 제목·요약에 있는 사실만 씁니다. 전망·해석·평가를 덧붙이지 마세요.\n"
+    f"· 다음 단어는 근거 기사에 그 단어가 있을 때만 씁니다: {'·'.join(INTERPRETIVE_WORDS)}\n"
+    "· 주어는 기사의 주어 그대로. 예: 기사가 '與 발의 강행'이면 '이재명 대통령 … 강행'으로 바꾸지 말 것.\n"
+    "· 기사 동사를 바꾸지 마세요: '반대'를 '반발'로, '발의'를 '추진'으로, '언급'을 '강조'로 올리지 말 것.\n"
+    "· 한 사건은 한 항목만. 같은 사건을 다룬 기사가 여러 개면 가장 구체적인 기사 하나로 한 줄만 씁니다.\n"
+)
+
+
 def annotate(news_block_line: str, idx: int) -> str:
     """기사 한 줄 앞에 [#id] 부여."""
     return f"[#{idx}] {news_block_line}"
@@ -117,6 +131,7 @@ SPLIT_PROMPT = """다음 브리핑 항목은 서로 다른 기사 {n}건을 한 
 [항목] {body}
 {arts}
 규칙: 기사 하나당 ▪ 한 줄. 각 줄 끝에 {{src:#번호}}. 원문에 없는 내용 추가 금지.
+전망·해석·평가 표현({interp})은 기사에 그 단어가 있을 때만. 주어·동사는 기사 그대로.
 종결은 명사형(…음/됨/임). ▪ 줄만 출력."""
 
 
@@ -165,7 +180,8 @@ def enforce(briefing: str, pool: list[dict], client=None,
                 resp = client.messages.create(
                     model=model, max_tokens=600,
                     messages=[{"role": "user", "content": SPLIT_PROMPT.format(
-                        n=len(ids), body=body, arts=_articles_block(pool, ids))}])
+                        n=len(ids), body=body, arts=_articles_block(pool, ids),
+                        interp="·".join(INTERPRETIVE_WORDS))}])
                 gen = [l.strip() for l in (resp.content[0].text or "").split("\n")
                        if l.strip().startswith("▪")]
             except Exception as e:
